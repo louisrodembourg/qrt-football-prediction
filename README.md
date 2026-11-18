@@ -1,55 +1,69 @@
-# Football Match Prediction ⚽
+# Football Match Prediction
 
-Prédire l'issue d'un match (`HOME_WINS` / `DRAW` / `AWAY_WINS`) à partir de statistiques agrégées d'équipes et de joueurs. Data Challenge **QRT « Football : Qui va gagner ? »**.
+Predicting the outcome of a football match (`HOME_WINS` / `DRAW` / `AWAY_WINS`) from
+aggregated team and player statistics, for the **QRT Data Challenge** "Football: who will
+win?".
 
-Approche **data-centric** : l'effort porte sur les features et la rigueur de validation, pas sur la complexité des modèles.
+The approach is **data-centric**: the effort goes into features and validation rigour,
+not model complexity.
 
-## Résultats
+## Results
 
-| Méthode | Validation | Score en ligne |
+| Method | Validation | Online score |
 |---|---|---|
-| **Stacking LightGBM + XGBoost + CatBoost** (retenu) | 0.4935 – 0.4956 (CV) | **0.4913** |
-| CatBoost features équipe seules (robuste au shift) | 0.4990 (validation proxy) | 0.4888 |
-| Blend 50 % TabICL + 50 % CatBoost | 0.4947 (CV) | 0.4880 |
-| Ensemble glouton (CatBoost + TabICL + LogReg) | 0.4957 (CV imbriquée) | 0.4873 |
-| TabICL seul (foundation model tabulaire) | 0.4952 (CV) | — |
+| **Stacking LightGBM + XGBoost + CatBoost** (final submission) | 0.4935 – 0.4956 (CV) | **0.4913** |
+| CatBoost on team features only (robust to the shift) | 0.4990 (proxy validation) | 0.4888 |
+| 50 % TabICL + 50 % CatBoost blend | 0.4947 (CV) | 0.4880 |
+| Greedy ensemble (CatBoost + TabICL + LogReg) | 0.4957 (nested CV) | 0.4873 |
+| TabICL alone (tabular foundation model) | 0.4952 (CV) | — |
 
-Métrique : accuracy. Le problème est très bruité : 0.49–0.50 correspond au haut du classement.
+Metric: accuracy. The problem is very noisy: 0.49–0.50 is the top of the leaderboard.
 
-**Conclusion.** Tous les scores en ligne tiennent dans 0.004, soit l'ordre de grandeur de l'incertitude du classement (±0.003 sur 25 000 matchs). Les variantes sont donc statistiquement équivalentes. Le stacking est conservé comme soumission finale, et j'ai arrêté d'optimiser sur le classement pour ne pas surapprendre le leaderboard.
+**Conclusion.** All online scores fall within 0.004, which is the size of the leaderboard's
+own uncertainty (±0.003 on 25,000 matches). The variants are statistically equivalent. I
+kept the stacking as the final submission and stopped optimising against the leaderboard
+so as not to overfit it.
 
-## Méthodes
+## Methods
 
-1. **Pipeline GBDT** : feature engineering métier (environ 2 800 variables), sélection dans chaque fold, feature auxiliaire « différence de buts prédite », stacking de boosters.
+1. **GBDT pipeline:** domain feature engineering (about 2,800 variables), feature selection
+   inside each fold, an auxiliary "predicted goal difference" feature, and a stack of
+   boosters.
    → [docs/methodology_fr.md](docs/methodology_fr.md)
-2. **Foundation model tabulaire (TabICL)** : transformer pré-entraîné qui prédit par *in-context learning*, sans entraînement ni tuning, comparé au GBDT sur les mêmes folds.
+2. **Tabular foundation model (TabICL):** a pre-trained transformer that predicts through
+   in-context learning, with no training or tuning, compared with the GBDT on the same folds.
    → [docs/tabular_foundation_model.md](docs/tabular_foundation_model.md)
-3. **Validation et robustesse** : correction d'une fuite, ensemble validé en CV imbriquée, diagnostic du décalage train/test.
+3. **Validation and robustness:** a leak found and fixed, an ensemble validated with nested
+   CV, and a diagnosis of the train/test shift.
    → [docs/validation_robustesse.md](docs/validation_robustesse.md)
 
-**Constats clés**
-- Un modèle pré-entraîné sans réglage atteint le niveau de la pipeline optimisée, et les deux sont d'accord sur 92 % des prédictions : le plafond vient des données, pas du modèle.
-- Train et test suivent des distributions différentes : un classifieur les distingue avec une AUC de 0.98. C'est pour cette raison que les gains de CV ne se retrouvent pas en ligne.
+*The detailed write-ups in `docs/` are in French.*
 
-## Utilisation
+**Key findings**
+- A pre-trained model with no tuning matches the optimised pipeline, and the two agree on
+  92 % of predictions: the ceiling comes from the data, not the model.
+- Train and test follow different distributions: a classifier tells them apart with an AUC
+  of 0.98. This is why cross-validation gains do not carry over to the online score.
+
+## Usage
 
 ```bash
 pip install -r requirements.txt
 
-python scripts/run_pipeline.py --model stack               # Pipeline GBDT -> submission/
-python scripts/test_tabular_fm.py --device cpu             # Benchmark TabICL vs CatBoost (CV)
-python scripts/ensemble_search.py --leakfree --submit      # Ensemble glouton validé en CV imbriquée
-python scripts/adversarial_validation.py                   # Shift train/test + validation proxy
+python scripts/run_pipeline.py --model stack               # GBDT pipeline -> submission/
+python scripts/test_tabular_fm.py --device cpu             # TabICL vs CatBoost benchmark (CV)
+python scripts/ensemble_search.py --leakfree --submit      # greedy ensemble, nested CV
+python scripts/adversarial_validation.py                   # train/test shift + proxy validation
 ```
 
-Les données QRT sont à placer dans `data/` (non versionnées).
+The QRT data goes in `data/` (not versioned).
 
 ## Structure
 
 ```
-src/          data.py (chargement) · features.py (feature engineering) · utils.py (logging des runs)
+src/          data.py (loading) · features.py (feature engineering) · utils.py (run logging)
 scripts/      run_pipeline.py · test_tabular_fm.py · ensemble_search.py · adversarial_validation.py
-              optimize_*.py (Optuna : features, hyperparamètres, seuils)
-docs/         une fiche par méthode
-experiments/  config JSON + score + logs de chaque run
+              optimize_*.py (Optuna: features, hyperparameters, thresholds)
+docs/         one write-up per method
+experiments/  JSON config, score and logs for every run
 ```
