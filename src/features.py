@@ -1,241 +1,160 @@
-import pandas as pd
+"""Feature engineering: one row per match, from team statistics and a variable number of players.
+
+Column vocabulary: a raw statistic is `TEAM_<STAT>_<SCOPE>`, where the scope is a window and an
+aggregate (`season_sum`, `5_last_match_average`...). Sides are suffixes for teams (`..._HOME`) and
+prefixes for players (`P_HOME_<position>_...`).
+"""
+
 import numpy as np
+import pandas as pd
+
+EPS = 1e-6
+
+RECENT = ["5_last_match_average", "5_last_match_std", "5_last_match_sum"]
+SEASON = ["season_average", "season_std", "season_sum"]
+
+# - "submitted": the columns behind the published scores, with the gaps of the original code (see
+#   docs/gbdt_pipeline.md): no efficiency over the season, no player-level comparison;
+# - "fixed": plus the efficiencies over the season;
+# Then one idea at a time on top of "fixed":
+# - "matchups": player-level comparisons between the two sides;
+# - "everyone": the 18 % of player rows without a position, ignored so far, become a position of their own;
+# - "missing": absent statistics stay missing instead of becoming 0, the worst value (boosted trees only).
+FEATURE_SETS = ("submitted", "fixed", "matchups", "everyone", "missing")
+
+# Home / away ratio of the same statistic
+RATIO_STATS = ["BALL_POSSESSION", "ATTACKS", "DANGEROUS_ATTACKS", "SHOTS_TOTAL", "SHOTS_ON_TARGET",
+               "SHOTS_INSIDEBOX", "PASSES", "SUCCESSFUL_PASSES", "CORNERS"]
+
+# Efficiency of one team: name -> (numerator, denominator). They separate quality from volume.
+EFFICIENCIES = {
+    "SHOT_ACCURACY": ("SHOTS_ON_TARGET", "SHOTS_TOTAL"),
+    "CONVERSION": ("GOALS", "SHOTS_TOTAL"),
+    "INSIDEBOX_SHARE": ("SHOTS_INSIDEBOX", "SHOTS_TOTAL"),
+    "DANGER_RATIO": ("DANGEROUS_ATTACKS", "ATTACKS"),
+    "PASS_COMPLETION": ("SUCCESSFUL_PASSES", "PASSES"),
+}
+
+
+def _ratio(a, b):
+    return a / (b + EPS)
+
 
 def aggregate_players_by_position(player_df, prefix):
-    """
-    Aggregates player statistics by position (Mean and Sum).
-    """
-    numeric_cols = player_df.select_dtypes(include=[np.number]).columns.tolist()
-    if 'ID' not in numeric_cols: numeric_cols.append('ID')
-    
-    cols_to_use = numeric_cols + ['POSITION']
-    #For every match and position, compute mean and sum of numeric stats
-    pivot_df = player_df[cols_to_use].groupby(['ID', 'POSITION']).agg(['mean', 'sum'])
-    # Flatten MultiIndex columns
-    pivot_df.columns = [f'{c[0]}_{c[1]}' for c in pivot_df.columns]
-    flat_df = pivot_df.unstack(level='POSITION')
-    # Rename columns to include prefix and position
-    flat_df.columns = [f'{prefix}_{pos}_{col}' for col, pos in flat_df.columns]
-    flat_df.reset_index(inplace=True)
-    flat_df.fillna(0, inplace=True)
-    return flat_df
-
-def build_features(team_home, team_away, player_home, player_away):
-    """
-    Combines data, calculates ratios, smart deltas, and performs cleaning.
-    """
-    print("--- Feature Construction ---")
-    
-    # Fusions
-    p_home_agg = aggregate_players_by_position(player_home, 'P_HOME')
-    p_away_agg = aggregate_players_by_position(player_away, 'P_AWAY')
-    # Merge team stats with aggregated player stats
-    df = team_home.merge(team_away, on='ID', suffixes=('_HOME', '_AWAY'))
-    df = df.merge(p_home_agg, on='ID', how='left')
-    df = df.merge(p_away_agg, on='ID', how='left')
-    df.fillna(0, inplace=True)
-
-    # Ratios and Efficiencies
-    EPS = 1e-6
-    try:
-        # Safe division 
-        def _safe_div(a, b):
-            return a / (b + EPS)
-        # Helper to find scopes for a given metric prefix
-        def _scopes(metric_prefix: str):
-            scopes = set()
-            for c in df.columns:
-                if not c.startswith(metric_prefix + '_'):
-                    continue
-                if not c.endswith('_HOME'):
-                    continue
-                scopes.add(c[len(metric_prefix) + 1 : -len('_HOME')])
-            return sorted(scopes)
-
-        def _col(base: str, side: str):
-            return f"{base}_{side}"
-
-        # Simple Ratios Home/Away
-        ratio_metrics = [
-            'TEAM_BALL_POSSESSION', 'TEAM_ATTACKS', 'TEAM_DANGEROUS_ATTACKS',
-            'TEAM_SHOTS_TOTAL', 'TEAM_SHOTS_ON_TARGET', 'TEAM_SHOTS_INSIDEBOX',
-            'TEAM_PASSES', 'TEAM_SUCCESSFUL_PASSES', 'TEAM_CORNERS'
-        ]
-        # Compute ratios
-        for m in ratio_metrics:
-            for sc in _scopes(m):
-                base = f"{m}_{sc}"
-                h, a = _col(base, 'HOME'), _col(base, 'AWAY')
-                if h in df.columns and a in df.columns:
-                    df[f'RATIO_{base}'] = _safe_div(df[h], df[a])
-
-        # Possession Share
-        for sc in _scopes('TEAM_BALL_POSSESSION'):
-            base = f"TEAM_BALL_POSSESSION_{sc}"
-            h, a = _col(base, 'HOME'), _col(base, 'AWAY')
-            if h in df.columns and a in df.columns:
-                df[f'HOME_POSSESSION_SHARE_{sc}'] = _safe_div(df[h], df[h] + df[a])
-
-        # Advanced Metrics (Conversion, Accuracy, Danger)
-        all_metrics = ['TEAM_SHOTS_TOTAL', 'TEAM_SHOTS_ON_TARGET', 'TEAM_SHOTS_INSIDEBOX', 'TEAM_GOALS',
-                  'TEAM_ATTACKS', 'TEAM_DANGEROUS_ATTACKS', 'TEAM_PASSES', 'TEAM_SUCCESSFUL_PASSES', 'TEAM_SAVES']
-        # Gather all scopes available in the data for these metrics (_season_sum, _last_5_games_avg)
-        all_scopes = set()
-        for m in all_metrics:
-            all_scopes |= set(_scopes(m))
-        all_scopes = sorted(all_scopes)
-
-        for sc in all_scopes:
-            # Column retrieval
-            cols = {m: (f"{m}_{sc}_HOME", f"{m}_{sc}_AWAY") for m in all_metrics}
-            
-            # Shot Accuracy
-            if cols['TEAM_SHOTS_ON_TARGET'][0] in df:
-                df[f'HOME_SHOT_ACCURACY_{sc}'] = _safe_div(df[cols['TEAM_SHOTS_ON_TARGET'][0]], df[cols['TEAM_SHOTS_TOTAL'][0]])
-            if cols['TEAM_SHOTS_ON_TARGET'][1] in df:
-                df[f'AWAY_SHOT_ACCURACY_{sc}'] = _safe_div(df[cols['TEAM_SHOTS_ON_TARGET'][1]], df[cols['TEAM_SHOTS_TOTAL'][1]])
-            if f'HOME_SHOT_ACCURACY_{sc}' in df:
-                df[f'DELTA_SHOT_ACCURACY_{sc}'] = df[f'HOME_SHOT_ACCURACY_{sc}'] - df[f'AWAY_SHOT_ACCURACY_{sc}']
-
-            # Conversion Rate
-            if cols['TEAM_GOALS'][0] in df:
-                df[f'HOME_CONVERSION_{sc}'] = _safe_div(df[cols['TEAM_GOALS'][0]], df[cols['TEAM_SHOTS_TOTAL'][0]])
-            if cols['TEAM_GOALS'][1] in df:
-                df[f'AWAY_CONVERSION_{sc}'] = _safe_div(df[cols['TEAM_GOALS'][1]], df[cols['TEAM_SHOTS_TOTAL'][1]])
-            if f'HOME_CONVERSION_{sc}' in df:
-                df[f'DELTA_CONVERSION_{sc}'] = df[f'HOME_CONVERSION_{sc}'] - df[f'AWAY_CONVERSION_{sc}']
-
-            # Inside Box Share
-            if cols['TEAM_SHOTS_INSIDEBOX'][0] in df:
-                df[f'HOME_INSIDEBOX_SHARE_{sc}'] = _safe_div(df[cols['TEAM_SHOTS_INSIDEBOX'][0]], df[cols['TEAM_SHOTS_TOTAL'][0]])
-            if cols['TEAM_SHOTS_INSIDEBOX'][1] in df:
-                df[f'AWAY_INSIDEBOX_SHARE_{sc}'] = _safe_div(df[cols['TEAM_SHOTS_INSIDEBOX'][1]], df[cols['TEAM_SHOTS_TOTAL'][1]])
-            if f'HOME_INSIDEBOX_SHARE_{sc}' in df:
-                df[f'DELTA_INSIDEBOX_SHARE_{sc}'] = df[f'HOME_INSIDEBOX_SHARE_{sc}'] - df[f'AWAY_INSIDEBOX_SHARE_{sc}']
-
-            # Danger Ratio
-            if cols['TEAM_DANGEROUS_ATTACKS'][0] in df:
-                df[f'HOME_DANGER_RATIO_{sc}'] = _safe_div(df[cols['TEAM_DANGEROUS_ATTACKS'][0]], df[cols['TEAM_ATTACKS'][0]])
-            if cols['TEAM_DANGEROUS_ATTACKS'][1] in df:
-                df[f'AWAY_DANGER_RATIO_{sc}'] = _safe_div(df[cols['TEAM_DANGEROUS_ATTACKS'][1]], df[cols['TEAM_ATTACKS'][1]])
-            if f'HOME_DANGER_RATIO_{sc}' in df:
-                df[f'DELTA_DANGER_RATIO_{sc}'] = df[f'HOME_DANGER_RATIO_{sc}'] - df[f'AWAY_DANGER_RATIO_{sc}']
-
-            # Pass Completion
-            if cols['TEAM_SUCCESSFUL_PASSES'][0] in df:
-                df[f'HOME_PASS_COMPLETION_{sc}'] = _safe_div(df[cols['TEAM_SUCCESSFUL_PASSES'][0]], df[cols['TEAM_PASSES'][0]])
-            if cols['TEAM_SUCCESSFUL_PASSES'][1] in df:
-                df[f'AWAY_PASS_COMPLETION_{sc}'] = _safe_div(df[cols['TEAM_SUCCESSFUL_PASSES'][1]], df[cols['TEAM_PASSES'][1]])
-            if f'HOME_PASS_COMPLETION_{sc}' in df:
-                df[f'DELTA_PASS_COMPLETION_{sc}'] = df[f'HOME_PASS_COMPLETION_{sc}'] - df[f'AWAY_PASS_COMPLETION_{sc}']
-
-            # Attack vs Defense (Shots on Target vs Saves)
-            if cols['TEAM_SHOTS_ON_TARGET'][0] in df and cols['TEAM_SAVES'][1] in df:
-                df[f'CROSS_HOME_SOT_minus_AWAY_SAVES_{sc}'] = df[cols['TEAM_SHOTS_ON_TARGET'][0]] - df[cols['TEAM_SAVES'][1]]
-            if cols['TEAM_SHOTS_ON_TARGET'][1] in df and cols['TEAM_SAVES'][0] in df:
-                df[f'CROSS_AWAY_SOT_minus_HOME_SAVES_{sc}'] = df[cols['TEAM_SHOTS_ON_TARGET'][1]] - df[cols['TEAM_SAVES'][0]]
-
-            # Saves per SOT faced
-            if cols['TEAM_SAVES'][0] in df and cols['TEAM_SHOTS_ON_TARGET'][1] in df:
-                df[f'HOME_SAVES_PER_SOT_FACED_{sc}'] = _safe_div(df[cols['TEAM_SAVES'][0]], df[cols['TEAM_SHOTS_ON_TARGET'][1]])
-            if cols['TEAM_SAVES'][1] in df and cols['TEAM_SHOTS_ON_TARGET'][0] in df:
-                df[f'AWAY_SAVES_PER_SOT_FACED_{sc}'] = _safe_div(df[cols['TEAM_SAVES'][1]], df[cols['TEAM_SHOTS_ON_TARGET'][0]])
-            if f'HOME_SAVES_PER_SOT_FACED_{sc}' in df:
-                df[f'DELTA_SAVES_PER_SOT_FACED_{sc}'] = df[f'HOME_SAVES_PER_SOT_FACED_{sc}'] - df[f'AWAY_SAVES_PER_SOT_FACED_{sc}']
-
-    except Exception:
-        pass
-
-    # -------------------------------------------------------------------------
-    # 🆕 NEW: MOMENTUM FEATURES (Short Term vs Long Term)
-    # -------------------------------------------------------------------------
-    # Compare "5_last_match_average" vs "season_average" to detect form
-    # If 5_last > season => Positive Momentum
-    
-    momentum_metrics = [
-        'TEAM_GOALS', 'TEAM_GAME_WON', 'TEAM_SHOTS_ON_TARGET', 
-        'TEAM_DANGEROUS_ATTACKS', 'TEAM_SUCCESSFUL_PASSES_PERCENTAGE',
-        'TEAM_CORNERS', 'TEAM_POSSESSION' # Some names might differ, check carefully
-    ]
-    
-    # Auto-detect existing metrics that have both suffixes
-    suffix_short = '5_last_match_average'
-    suffix_long = 'season_average'
-
-    print("--- Calculating Momentum (Short vs Long Term) ---")
-    
-    for col in team_home.columns:
-        # Check if this column is a "season_average" metric
-        if col.endswith(f"_{suffix_long}"):
-            metric_base = col.replace(f"_{suffix_long}", "")
-            
-            # Construct names for current dataframe (merged)
-            col_long_home = f"{metric_base}_{suffix_long}_HOME"
-            col_short_home = f"{metric_base}_{suffix_short}_HOME"
-            
-            col_long_away = f"{metric_base}_{suffix_long}_AWAY"
-            col_short_away = f"{metric_base}_{suffix_short}_AWAY"
-
-            # Check if short term version exists in df
-            if col_short_home in df.columns:
-                # HOME Momentum
-                df[f'MOMENTUM_{metric_base}_HOME'] = df[col_short_home] - df[col_long_home]
-                # Scaled Momentum (relative to season average)
-                # df[f'MOMENTUM_PCT_{metric_base}_HOME'] = _safe_div(df[col_short_home] - df[col_long_home], df[col_long_home])
-
-            if col_short_away in df.columns:
-                # AWAY Momentum
-                df[f'MOMENTUM_{metric_base}_AWAY'] = df[col_short_away] - df[col_long_away]
+    """Mean and sum of every player statistic, per match and position. Rows without a position are ignored."""
+    stats = [c for c in player_df.select_dtypes(include=[np.number]).columns if c != "ID"]
+    table = player_df.groupby(["ID", "POSITION"])[stats].agg(["mean", "sum"])
+    table.columns = [f"{stat}_{agg}" for stat, agg in table.columns]
+    table = table.unstack(level="POSITION").copy()
+    table.columns = [f"{prefix}_{position}_{stat}" for stat, position in table.columns]
+    return table.reset_index()
 
 
-    # Smart Deltas (Physics & Creativity)
-    try:
-        # Duel Striker vs Goalkeeper
-        c_shot_h = [c for c in df.columns if 'P_HOME' in c and 'FORWARD' in c and 'SHOTS' in c and 'TARGET' in c and 'sum' in c]
-        c_save_a = [c for c in df.columns if 'P_AWAY' in c and 'GOALKEEPER' in c and 'SAVES' in c and 'sum' in c]
-        if c_shot_h and c_save_a: df['DUEL_ATT_H_GK_A'] = df[c_shot_h[0]] - df[c_save_a[0]]
-            
-        c_shot_a = [c for c in df.columns if 'P_AWAY' in c and 'FORWARD' in c and 'SHOTS' in c and 'TARGET' in c and 'sum' in c]
-        c_save_h = [c for c in df.columns if 'P_HOME' in c and 'GOALKEEPER' in c and 'SAVES' in c and 'sum' in c]
-        if c_shot_a and c_save_h: df['DUEL_ATT_A_GK_H'] = df[c_shot_a[0]] - df[c_save_h[0]]
+def _scopes(df, stat):
+    start, end = f"TEAM_{stat}_", "_HOME"
+    return sorted(c[len(start):-len(end)] for c in df.columns if c.startswith(start) and c.endswith(end))
 
-        # Physical Dominance (Duels)
-        col_duel = 'PLAYER_DUELS_WON'
-        cols_duels_h = [c for c in df.columns if 'P_HOME' in c and col_duel in c and 'sum' in c]
-        cols_duels_a = [c for c in df.columns if 'P_AWAY' in c and col_duel in c and 'sum' in c]
-        if cols_duels_h: df['PHYSICAL_DOMINANCE'] = df[cols_duels_h].sum(axis=1) - df[cols_duels_a].sum(axis=1)
 
-        # Creativity (Key Passes)
-        col_key = 'PLAYER_KEY_PASSES'
-        cols_key_h = [c for c in df.columns if 'P_HOME' in c and col_key in c and 'sum' in c]
-        cols_key_a = [c for c in df.columns if 'P_AWAY' in c and col_key in c and 'sum' in c]
-        if cols_key_h: df['CREATIVITY_DIFF'] = df[cols_key_h].sum(axis=1) - df[cols_key_a].sum(axis=1)
-    except Exception: pass
+def _team_features(df, scopes):
+    """Ratios, efficiencies and attack-versus-goalkeeper comparisons."""
+    new = {}
 
-    # Classic Deltas (Home - Away)
-    numeric_cols = df.select_dtypes(include=[np.number]).columns
-    base_features = sorted(list(set([c.replace('_HOME', '') for c in numeric_cols if '_HOME' in c])))
-    for col in base_features:
-        col_h, col_a = f"{col}_HOME", f"{col}_AWAY"
-        if col_h in df.columns and col_a in df.columns: df[f'DELTA_{col}'] = df[col_h] - df[col_a]
+    def stat(name, scope, side):
+        return df[f"TEAM_{name}_{scope}_{side}"]
 
-    # Targeted Removal
-    deltas_to_drop = [
-        'DELTA_TEAM_GAME_WON_season_sum',
-        'DELTA_TEAM_GAME_LOST_season_sum',
-    ]
-    df.drop(columns=[c for c in deltas_to_drop if c in df.columns], inplace=True)
+    for name in RATIO_STATS:
+        for scope in _scopes(df, name):
+            new[f"RATIO_TEAM_{name}_{scope}"] = _ratio(stat(name, scope, "HOME"), stat(name, scope, "AWAY"))
+    for scope in _scopes(df, "BALL_POSSESSION"):
+        home, away = stat("BALL_POSSESSION", scope, "HOME"), stat("BALL_POSSESSION", scope, "AWAY")
+        new[f"HOME_POSSESSION_SHARE_{scope}"] = _ratio(home, home + away)
 
-    # Basic Cleaning
-    df = df.loc[:, (df != 0).any(axis=0)] # Remove columns with all 0s
-    zeros = (df == 0).mean()
-    df = df.loc[:, zeros < 0.995] # Remove quasi-empty columns
-    df = df.loc[:, ~df.columns.duplicated()]
-    
-    cols_to_drop = df.select_dtypes(include=['object']).columns
-    if len(cols_to_drop) > 0: df.drop(columns=cols_to_drop, inplace=True)
+    for scope in scopes:
+        for name, (num, den) in EFFICIENCIES.items():
+            home, away = (_ratio(stat(num, scope, side), stat(den, scope, side)) for side in ("HOME", "AWAY"))
+            new[f"HOME_{name}_{scope}"], new[f"AWAY_{name}_{scope}"] = home, away
+            new[f"DELTA_{name}_{scope}"] = home - away
 
-    drop_cols = ['LEAGUE_HOME', 'TEAM_NAME_HOME', 'LEAGUE_AWAY', 'TEAM_NAME_AWAY', 'LEAGUE', 'TEAM_NAME']
-    df.drop(columns=[c for c in drop_cols if c in df.columns], inplace=True)
-    
-    return df
+        shots_h, shots_a, saves_h, saves_a = (
+            stat(s, scope, side) for s in ("SHOTS_ON_TARGET", "SAVES") for side in ("HOME", "AWAY"))
+        new[f"CROSS_HOME_SOT_minus_AWAY_SAVES_{scope}"] = shots_h - saves_a
+        new[f"CROSS_AWAY_SOT_minus_HOME_SAVES_{scope}"] = shots_a - saves_h
+        home, away = _ratio(saves_h, shots_a), _ratio(saves_a, shots_h)
+        new[f"HOME_SAVES_PER_SOT_FACED_{scope}"], new[f"AWAY_SAVES_PER_SOT_FACED_{scope}"] = home, away
+        new[f"DELTA_SAVES_PER_SOT_FACED_{scope}"] = home - away
+    return new
+
+
+def _momentum(df, team_columns):
+    """Recent form minus season level: positive when a team is doing better than usual."""
+    new = {}
+    for col in team_columns:
+        if not col.endswith("_season_average"):
+            continue
+        stat = col.removesuffix("_season_average")
+        for side in ("HOME", "AWAY"):
+            recent = f"{stat}_5_last_match_average_{side}"
+            if recent in df.columns:
+                new[f"MOMENTUM_{stat}_{side}"] = df[recent] - df[f"{col}_{side}"]
+    return new
+
+
+def _squad_totals(df):
+    """Home minus away, all positions together: duels won and key passes."""
+    new = {}
+    for name, stat in (("PHYSICAL_DOMINANCE", "PLAYER_DUELS_WON"), ("CREATIVITY_DIFF", "PLAYER_KEY_PASSES")):
+        home, away = ([c for c in df.columns if side in c and stat in c and "sum" in c]
+                      for side in ("P_HOME", "P_AWAY"))
+        if home:
+            new[name] = df[home].sum(axis=1) - df[away].sum(axis=1)
+    return new
+
+
+def _player_matchups(df):
+    """Shots on target of the attackers against the saves of the opposing goalkeeper, then home minus away
+    for every position statistic."""
+    new = {}
+    for scope in ("season_average", "5_last_match_average"):
+        for home, away in (("HOME", "AWAY"), ("AWAY", "HOME")):
+            new[f"DUEL_ATT_{home}_GK_{away}_{scope}"] = (
+                df[f"P_{home}_attacker_PLAYER_SHOTS_ON_TARGET_{scope}_sum"]
+                - df[f"P_{away}_goalkeeper_PLAYER_SAVES_{scope}_sum"])
+    for col in [c for c in df.columns if c.startswith("P_HOME_")]:
+        name = col.removeprefix("P_HOME_")
+        if f"P_AWAY_{name}" in df.columns:
+            new[f"DELTA_P_{name}"] = df[col] - df[f"P_AWAY_{name}"]
+    return new
+
+
+def _add(df, new):
+    return pd.concat([df, pd.DataFrame(new, index=df.index)], axis=1)
+
+
+def build_features(team_home, team_away, player_home=None, player_away=None, feature_set="submitted"):
+    """Feature matrix of a set of matches, with an `ID` column, in the row order of `team_home`.
+    Without player tables, team features only. `feature_set` is one of FEATURE_SETS."""
+    if feature_set not in FEATURE_SETS:
+        raise ValueError(f"Unknown feature set: {feature_set}")
+    df = team_home.merge(team_away, on="ID", suffixes=("_HOME", "_AWAY"))
+    for players, prefix in ((player_home, "P_HOME"), (player_away, "P_AWAY")):
+        if players is not None:
+            if feature_set == "everyone":
+                players = players.assign(POSITION=players["POSITION"].fillna("unknown"))
+            df = df.merge(aggregate_players_by_position(players, prefix), on="ID", how="left")
+    df = df.select_dtypes(include=[np.number])
+    if feature_set != "missing":
+        df = df.fillna(0)
+
+    df = _add(df, _team_features(df, RECENT if feature_set == "submitted" else RECENT + SEASON))
+    df = _add(df, _momentum(df, team_home.columns))
+    df = _add(df, _squad_totals(df))
+    if feature_set == "matchups" and player_home is not None:
+        df = _add(df, _player_matchups(df))
+
+    stats = sorted({c.replace("_HOME", "") for c in df.columns if "_HOME" in c})
+    df = _add(df, {f"DELTA_{s}": df[f"{s}_HOME"] - df[f"{s}_AWAY"]
+                   for s in stats if f"{s}_HOME" in df.columns and f"{s}_AWAY" in df.columns})
+    df = df.drop(columns=["DELTA_TEAM_GAME_WON_season_sum", "DELTA_TEAM_GAME_LOST_season_sum"], errors="ignore")
+
+    # Constant-zero and quasi-empty columns
+    return df.loc[:, (df == 0).mean() < 0.995].copy()  # copy: one contiguous block
