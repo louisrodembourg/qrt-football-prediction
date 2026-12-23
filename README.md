@@ -10,6 +10,10 @@ statistics, for the **QRT data challenge** "Football: who will win?". Metric: ac
 a lot of luck: two good models differ by less than one point. The work went into leak-free validation, honest baselines
 and paired tests.
 
+<img src="docs/presentation.webp" alt="30-second presentation: the home-win baseline, a logistic regression against 2,790 features, four online scores with their error bars and the validation work" width="960">
+
+<sub>The project in 30 seconds. Every number is in the tables below.</sub>
+
 ## Results
 
 | Leak-free cross-validation, 12,303 matches | Accuracy | Log-loss |
