@@ -124,7 +124,8 @@ def build_model(name, goal_diff, config="regularised", seed=SEED):
     if name == "logreg":
         return make_pipeline(StandardScaler(), LogisticRegression(C=0.003, max_iter=2000))
     if name == "screen":
-        return make_booster("lgb", config, seed, colsample_bytree=0.1)
+        # Column-wise histograms: same model, 2.5 times faster on this many columns
+        return make_booster("lgb", config, seed, colsample_bytree=0.1, force_col_wise=True)
     if name == "stack":
         model = StackingClassifier([(b, make_booster(b, config, seed)) for b in BOOSTERS],
                                    final_estimator=LogisticRegression(C=CONFIGS[config]["meta_C"]), cv=5)

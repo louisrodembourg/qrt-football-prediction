@@ -27,8 +27,13 @@ def load_matrices(features, data_dir):
     return prepare_matrices(raw, "fixed" if features == "team" else features)[:3]
 
 
-def table(record, reference):
-    """Markdown table of the mean scores and of the paired gaps against `reference`."""
+def _p(p):
+    return "< 0.001" if p < 0.001 else f"{p:.3f}"
+
+
+def table(record):
+    """Markdown table of the mean scores and of the paired gaps against the reference model."""
+    reference = record["reference"]
     results = {spec: pd.DataFrame(folds) for spec, folds in record["results"].items()}
     lines = [f"{record['n_matches']} matches, {record['repeats']} x {record['folds']}-fold cross-validation, "
              f"gaps against `{reference}`", "",
@@ -38,10 +43,15 @@ def table(record, reference):
         cells = []
         for metric in ("accuracy", "log_loss"):
             gap, se, p = corrected_paired_test(folds[metric] - results[reference][metric], 1 / record["folds"])
-            cells += ["—", "—"] if spec == reference else [f"{gap:+.4f} ± {se:.4f}", f"{p:.3f}"]
+            cells += ["—", "—"] if spec == reference else [f"{gap:+.4f} ± {se:.4f}", _p(p)]
         lines.append(f"| {spec} | {folds['accuracy'].mean():.4f} | {folds['log_loss'].mean():.4f} "
                      f"| {' | '.join(cells)} |")
     return "\n".join(lines)
+
+
+def save(record, path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(record, indent=1) + "\n")
 
 
 def main():
@@ -62,6 +72,7 @@ def main():
         if (record["folds"], record["repeats"]) != (args.folds, args.repeats):
             sys.exit(f"{path} holds {record['repeats']} x {record['folds']} folds: use another --name")
 
+    record["reference"] = args.reference
     # Grouped by feature set: only one matrix in memory at a time
     todo = [s for s in dict.fromkeys([args.reference, *args.models]) if s not in record["results"]]
     for features in dict.fromkeys(s.partition("@")[2] or "submitted" for s in todo):
@@ -73,9 +84,9 @@ def main():
                                    on_fold=lambda r, spec=spec: print(f"  {spec} {r}", flush=True))
             record["results"][spec] = folds.to_dict("records")
             record["n_matches"] = len(y)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(record, indent=1))
-    print(table(record, args.reference))
+            save(record, path)
+    save(record, path)
+    print(table(record))
 
 
 if __name__ == "__main__":
