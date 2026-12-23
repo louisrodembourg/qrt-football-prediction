@@ -13,8 +13,8 @@ from sklearn.base import BaseEstimator, TransformerMixin, clone
 from sklearn.dummy import DummyClassifier
 from sklearn.ensemble import StackingClassifier
 from sklearn.feature_selection import SelectFromModel
-from sklearn.linear_model import LogisticRegression
-from sklearn.model_selection import KFold, cross_val_predict
+from sklearn.linear_model import LogisticRegression, LogisticRegressionCV
+from sklearn.model_selection import KFold, StratifiedKFold, cross_val_predict
 from sklearn.pipeline import Pipeline, make_pipeline
 from sklearn.preprocessing import StandardScaler
 
@@ -122,7 +122,9 @@ def build_model(name, goal_diff, config="regularised", seed=SEED):
     if name == "majority":
         return DummyClassifier(strategy="prior")
     if name == "logreg":
-        return make_pipeline(StandardScaler(), LogisticRegression(C=0.003, max_iter=2000))
+        # The penalty is chosen on the train rows of the fold, never on the validation ones
+        return make_pipeline(StandardScaler(), LogisticRegressionCV(
+            Cs=np.logspace(-5, -3, 5), cv=StratifiedKFold(3), scoring="neg_log_loss", max_iter=2000))
     if name == "screen":
         # Column-wise histograms: same model, 2.5 times faster on this many columns
         return make_booster("lgb", config, seed, colsample_bytree=0.1, force_col_wise=True)
