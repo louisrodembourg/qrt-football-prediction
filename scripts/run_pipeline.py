@@ -1,295 +1,55 @@
+"""Cross-validate one model, then fit it on the full train set and write a submission.
+
+    python scripts/run_pipeline.py --model stack                       # CV score only
+    python scripts/run_pipeline.py --model stack --config submitted --submit
 """
-Football Match Prediction Pipeline.
-Includes: Feature Engineering, Feature Selection, and Model Stacking/Boosting.
 
-This file is structured to be read alongside `docs/methodology_fr.md`.
-"""
-
-# =============================================================================
-# 1. Imports and Configuration
-# =============================================================================
-
-import pandas as pd
-import numpy as np
-import os
-import re
-import glob
-import json
-import datetime
-import warnings
 import argparse
 import sys
-from typing import cast, Protocol, Any
+import time
+from pathlib import Path
 
-# Machine Learning & Stats
-from sklearn.calibration import CalibratedClassifierCV 
-from sklearn.neural_network import MLPClassifier
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from sklearn.decomposition import PCA
-from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import StandardScaler, LabelEncoder
-from sklearn.impute import SimpleImputer
-from sklearn.model_selection import StratifiedKFold, KFold, cross_val_score, train_test_split, cross_val_predict
-from sklearn.ensemble import VotingClassifier, StackingClassifier
-from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import accuracy_score
-from sklearn.base import BaseEstimator
-from sklearn.feature_selection import SelectFromModel
-
-# Boosting Libraries
-import lightgbm as lgb
-import xgboost as xgb
-import optuna
-from catboost import CatBoostClassifier, CatBoostRegressor
-
-# Add project root to sys.path to allow imports from src/
-current_dir = os.path.dirname(os.path.abspath(__file__))
-project_root = os.path.dirname(current_dir)
-sys.path.append(project_root)
-
-# Custom Modules
-try:
-    from src.data import load_data
-    from src.features import build_features
-    from src.utils import save_experiment
-except ImportError:
-    # If running from root without package structure
-    sys.path.append(os.path.join(project_root, 'src'))
-    from data import load_data
-    from features import build_features
-    from utils import save_experiment
-
-# Configuration
-warnings.filterwarnings('ignore')
-
-# To clean output and avoid warnings
-class _ProbClassifier(Protocol):
-    classes_: Any
-
-    def fit(self, X: Any, y: Any) -> Any: ...
-    def predict(self, X: Any) -> Any: ...
-    def predict_proba(self, X: Any) -> Any: ...
+from src.data import DATA_DIR, load_data, prepare_matrices
+from src.evaluation import accuracy_se, cross_validate
+from src.features import FEATURE_SETS
+from src.models import CONFIGS, MODELS, build_model
+from src.utils import make_submission, save_experiment
 
 
-def _parse_args():
-    parser = argparse.ArgumentParser(description="Football Pipeline: Training and Submission")
-    parser.add_argument(
-        "--model",
-        choices=["lgb", "xgb", "cat", "stack"],
-        default=None,
-        help="Model to use: lgb, xgb, cat, stack.",
-    )
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--model", choices=MODELS, default="stack")
+    parser.add_argument("--config", choices=CONFIGS, default="regularised",
+                        help="'submitted' = hyperparameters and feature count of the 0.4913 submission")
+    parser.add_argument("--features", choices=FEATURE_SETS, default="submitted")
+    parser.add_argument("--team-only", action="store_true", help="ignore the player files")
+    parser.add_argument("--submit", action="store_true", help="fit on the full train set and predict the test set")
+    parser.add_argument("--data", type=Path, default=DATA_DIR)
     return parser.parse_args()
 
 
-def _prompt_model_choice() -> str:
-    print("\n=== Model Choice ===")
-    print("1. LightGBM (lgb)")
-    print("2. XGBoost (xgb)")
-    print("3. CatBoost (cat)")
-    print("4. Stacking (stack) [default]")
-    choice = input("Your choice (1/2/3/4): ").strip()
-    mapping = {"1": "lgb", "2": "xgb", "3": "cat", "4": "stack"}
-    return mapping.get(choice, "stack")
+def main():
+    args = parse_args()
+    X, y, goal_diff, X_test, test_ids = prepare_matrices(
+        load_data(args.data, players=not args.team_only, test=args.submit), args.features)
+    print(f"{X.shape[0]} matches, {X.shape[1]} features")
 
-# =============================================================================
-# 5. Main Pipeline (`if __name__ == "__main__":`)
-# =============================================================================
+    model = build_model(args.model, goal_diff, args.config)
+    start = time.time()
+    folds = cross_validate(model, X, y, on_fold=lambda r: print(
+        f"  fold {r['fold'] + 1}: accuracy {r['accuracy']:.4f}  log-loss {r['log_loss']:.4f}", flush=True))
+    score = folds["accuracy"].mean()
+    print(f"{args.model} ({args.config}): accuracy {score:.4f} (standard error {accuracy_se(score, len(y)):.4f}), "
+          f"log-loss {folds['log_loss'].mean():.4f}, {time.time() - start:.0f}s")
+
+    submission = make_submission(test_ids, model.fit(X, y).predict_proba(X_test)) if args.submit else None
+    params = {"model": args.model, "config": args.config, "features": args.features, "team_only": args.team_only,
+              "folds": folds["accuracy"].tolist(),
+              "log_loss": folds["log_loss"].mean(), **CONFIGS[args.config]}
+    save_experiment(score, params, f"{args.model}, {args.config}, leak-free CV", submission)
+
 
 if __name__ == "__main__":
-
-    args = _parse_args()
-    
-    # --- 5.A Data Preparation ---
-    (xt_h, xt_a, xp_h, xp_a, y_train_raw, y_supp, 
-     xtest_h, xtest_a, xpt_h, xpt_a) = load_data()
-
-    # --- 5.A Data Preparation (Feature Construction) ---
-    X_train = build_features(xt_h, xt_a, xp_h, xp_a)
-    X_test = build_features(xtest_h, xtest_a, xpt_h, xpt_a)
-    print(f"Initial Dimensions : Train={X_train.shape}, Test={X_test.shape}")
-    
-    # --- 5.B Cleaning and Feature Selection ---
-    
-    # 5.B.1 Correlation Removal
-    print("Correlation Analysis (Train set)...")
-    
-    features_for_corr = X_train.drop(columns=['ID'], errors='ignore').select_dtypes(include=[np.number])
-    corr_matrix = features_for_corr.corr().abs()
-    #  Select upper triangle of correlation matrix
-    upper = corr_matrix.where(np.triu(np.ones(corr_matrix.shape), k=1).astype(bool))
-    
-    to_drop = [column for column in upper.columns if any(upper[column] > 0.95)]
-    print(f"📉 Removing {len(to_drop)} correlated columns (>0.95)...")
-    
-    X_train.drop(columns=to_drop, errors='ignore', inplace=True)
-    X_test.drop(columns=to_drop, errors='ignore', inplace=True)
-
-    # 5.B.2 Alignment Train/Test
-    print("Column Alignment...")
-    
-    X_train, X_test = X_train.align(X_test, join='inner', axis=1)
-    print(f"✅ Synchronized Dimensions : Train={X_train.shape}, Test={X_test.shape}")
-
-    # Handling ID
-    if 'ID' in X_test.columns:
-        ID_test = X_test['ID']
-    else:
-        ID_test = X_test.index 
-    
-    # Drop ID for training
-    X_train_final = X_train.drop(columns=['ID'], errors='ignore')
-    X_test_final = X_test.drop(columns=['ID'], errors='ignore')
-
-    # Target Reconstruction
-    # Y_train.csv is OHE (HOME_WINS, DRAW, AWAY_WINS), we need a single column for classification
-    if 'TARGET' in y_train_raw.columns:
-        y_target = y_train_raw['TARGET'].replace({'AWAY_WINS': 0, 'DRAW': 1, 'HOME_WINS': 2})
-    else:
-        # Reconstruct target from OHE columns
-        # 0: AWAY_WINS, 1: DRAW, 2: HOME_WINS
-        y_target = y_train_raw[['AWAY_WINS', 'DRAW', 'HOME_WINS']].idxmax(axis=1).replace({
-            'AWAY_WINS': 0, 'DRAW': 1, 'HOME_WINS': 2
-        })
-
-    # 5.B.3 Feature Selection (MOVED TO PIPELINE TO AVOID LEAKAGE)
-    # The selection led to Overfitting/Optimistic bias in CV.
-    # Now handled inside the model pipeline.
-    print("Feature Selection will be handled inside the Model Pipeline.")
-    
-    # --- 5.C Auxiliary Feature (Goal Diff) ---
-    print("Training Auxiliary Model (Goal Diff)...")
-    y_goal_diff = y_supp['GOAL_DIFF_HOME_AWAY']
-    
-    # Removing extreme outliers if any (optional, standard scaling is robust enough)
-    
-    cat_reg = CatBoostRegressor(iterations=500, depth=6, learning_rate=0.05, loss_function='RMSE', verbose=0, random_seed=42)
-    
-    # Cross-Val Predictions for Train (to avoid leak)
-    # We predict goal diff for each fold, then use it as feature
-    goal_diff_preds_train = cross_val_predict(cat_reg, X_train_final, y_goal_diff, cv=5, n_jobs=-1)
-    
-    # Fit on full train for Test prediction
-    cat_reg.fit(X_train_final, y_goal_diff)
-    goal_diff_preds_test = cat_reg.predict(X_test_final)
-    
-    # Add as feature
-    X_train_final['PRED_GOAL_DIFF'] = goal_diff_preds_train
-    X_test_final['PRED_GOAL_DIFF'] = goal_diff_preds_test
-    print("✅ Auxiliary Feature added.")
-
-    # =============================================================================
-    # 6. Model Training & Prediction
-    # =============================================================================
-    
-    model_choice = args.model if args.model else _prompt_model_choice()
-    
-    # Hyperparameters (Aggressive Regularization to fix High Variance)
-    # Reduced complexity to prevent overfitting (Low Depth, High Reg)
-    params_lgb = {
-        'n_estimators': 300, 
-        'learning_rate': 0.015, 
-        'num_leaves': 31, 
-        'subsample': 0.8, 
-        'colsample_bytree': 0.6,
-        'max_depth': 6,  # Reduced from 18
-        'min_child_samples': 100, # Increased from 53
-        'reg_alpha': 10.0, # Increased massiveley (L1)
-        'reg_lambda': 20.0,  # Increased massiveley (L2)
-        'random_state': 42, 'verbose': -1,'n_jobs': -1
-    }
-    
-    params_xgb = {
-        'n_estimators': 300, 
-        'learning_rate': 0.02, 
-        'max_depth': 4, # Reduced
-        'subsample': 0.8, 
-        'colsample_bytree': 0.6, 
-        'eval_metric': 'mlogloss','tree_method': 'hist',
-        'reg_alpha': 5.0, # Increased
-        'reg_lambda': 10.0, # Increased
-        'random_state': 42, 'gamma': 1.0, 'min_child_weight': 5,
-        'n_jobs': -1
-    }
-    
-    params_cat = {
-        'iterations': 800, 
-        'learning_rate': 0.02, 
-        'depth': 6, # Reduced from 10
-        'l2_leaf_reg': 10.0, # Increased
-        'border_count': 101, 'subsample': 0.8,
-        'random_strength': 5.0,
-        'rsm': 0.6,
-        'verbose': 0, 'random_seed': 42,'bootstrap_type': 'Bernoulli',
-        'allow_writing_files': False
-    }
-
-    # Model Definition
-    
-    # Feature Selector for Pipeline
-    # DRASTIC REDUCTION: 1350 -> 250 Features
-    selector = SelectFromModel(
-        estimator=lgb.LGBMClassifier(n_estimators=100, learning_rate=0.05, num_leaves=31, importance_type='gain', random_state=42, verbose=-1, n_jobs=1),
-        max_features=250, # Keep only top 10% strongest signals
-        threshold=-np.inf
-    )
-
-    base_model = None
-    if model_choice == 'lgb':
-        base_model = lgb.LGBMClassifier(**params_lgb)
-    elif model_choice == 'xgb':
-        base_model = xgb.XGBClassifier(**params_xgb)
-    elif model_choice == 'cat':
-        base_model = CatBoostClassifier(**params_cat)
-    elif model_choice == 'stack':
-        # Stacking
-        estimators = [
-            ('lgb', lgb.LGBMClassifier(**params_lgb)),
-            ('xgb', xgb.XGBClassifier(**params_xgb)),
-            ('cat', CatBoostClassifier(**params_cat))
-        ]
-        
-        # Removed Calibration to reduce complexity (Direct Stacking)
-        stacking_clf = StackingClassifier(
-            estimators=estimators,
-            final_estimator=LogisticRegression(C=0.1), # Regularize the meta-learner too
-            cv=5,
-            n_jobs=-1
-        )
-        base_model = stacking_clf
-        
-    # Wrap in Pipeline to prevent leakage during Feature Selection
-    model = make_pipeline(selector, base_model)
-
-    # 6.1 Validation (Robust Estimate with CV)
-    print(f"--- Training {model_choice.upper()} (Cross-Validation) ---")
-    
-    # Utilisation de la validation croisée (5 folds) pour un score robuste
-    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
-    scores = cross_val_score(model, X_train_final, y_target, cv=cv, scoring='accuracy', n_jobs=-1)
-    
-    score = np.mean(scores)
-    std_score = np.std(scores)
-    
-    print(f"📊 CV Score (5-Folds) : {score:.4f} (+/- {std_score:.4f})")
-    
-    if score < 0.4870:
-        print(f"⚠️ Score too low (< 0.4850). Aborting full training.")
-        save_experiment(score, {"model": model_choice}, "Score insufficient", None)
-    else:
-        # 6.2 Full Training
-        print(f"🚀 Score valid! Retraining on FULL dataset...")
-        model.fit(X_train_final, y_target)
-        
-        # 6.3 Prediction
-        print("🔮 Predicting Test set...")
-        test_probs = model.predict_proba(X_test_final)
-        test_preds = np.argmax(test_probs, axis=1) # 0, 1, 2
-        
-        # Export in OHE format (HOME_WINS, DRAW, AWAY_WINS)
-        submission = pd.DataFrame({'ID': ID_test})
-        submission['HOME_WINS'] = (test_preds == 2).astype(int)
-        submission['DRAW'] = (test_preds == 1).astype(int)
-        submission['AWAY_WINS'] = (test_preds == 0).astype(int)
-        
-        save_experiment(score, {"model": model_choice}, f"Full Run {model_choice}", submission)
+    main()

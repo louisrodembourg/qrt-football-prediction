@@ -1,53 +1,44 @@
-import pandas as pd
-import os
-import json
+"""Logging of the runs and writing of the submissions."""
+
 import datetime
-import glob
-import re
+import json
+import subprocess
 
-def save_experiment(cv_score, params_dict, description, submission_df=None, folder='experiments'):
-    """
-    Saves the experiment configuration (JSON) and the submission file if validated.
-    """
-    os.makedirs(folder, exist_ok=True)
+import numpy as np
+import pandas as pd
+
+from src.data import CLASSES, ROOT
+
+RUNS_DIR = ROOT / "experiments" / "runs"
+SUBMISSIONS_DIR = ROOT / "submission"
+
+
+def _git_commit():
+    out = subprocess.run(["git", "describe", "--always", "--dirty"], cwd=ROOT, check=False,
+                         capture_output=True, text=True)
+    return out.stdout.strip() or None
+
+
+def make_submission(test_ids, proba):
+    """One-hot table expected by the challenge, from the (n, 3) probabilities in the order of CLASSES."""
+    one_hot = np.eye(3, dtype=int)[np.asarray(proba).argmax(axis=1)]
+    table = pd.DataFrame(one_hot, columns=CLASSES)[CLASSES[::-1]]
+    table.insert(0, "ID", np.asarray(test_ids))
+    return table
+
+
+def save_experiment(cv_score, params, description, submission=None, folder=RUNS_DIR):
+    """Log a run as JSON, with the commit that produced it; write its submission under the same name."""
+    folder.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    base_name = f"cv{cv_score:.4f}_{timestamp}"
-    
-    # 1. Save Config (JSON)
-    config_filename = f"{folder}/conf_{base_name}.json"
-    log_data = {
-        "timestamp": timestamp,
-        "cv_score": cv_score,
-        "description": description,
-        "parameters": params_dict,
-        "status": "ABORTED" if submission_df is None else "COMPLETED"
-    }
-    
-    with open(config_filename, 'w') as f:
-        json.dump(log_data, f, indent=4)
-    
-    print(f"\n[INFO] Config saved: {config_filename}")
-
-    # 2. Save CSV (If validated)
-    if submission_df is not None:
-        # Raw version
-        csv_filename = f"{folder}/sub_{base_name}.csv"
-        submission_df.to_csv(csv_filename, index=False)
-        print(f"[INFO] Experiment CSV saved: {csv_filename}")
-        
-        # Incremental version for submission
-        os.makedirs('submission', exist_ok=True)
-        existing_files = glob.glob('submission/submission_V*.csv')
-        version = 1
-        if existing_files:
-            versions = []
-            for f in existing_files:
-                match = re.search(r'submission_V(\d+)\.csv', f)
-                if match:
-                    versions.append(int(match.group(1)))
-            if versions:
-                version = max(versions) + 1
-        
-        final_filename = f'submission/submission_V{version}.csv'
-        submission_df.to_csv(final_filename, index=False)
-        print(f"[SUCCESS] Ready for submission: '{final_filename}'")
+    name = f"cv{cv_score:.4f}_{timestamp}"
+    record = {"timestamp": timestamp, "commit": _git_commit(), "cv_score": cv_score, "description": description,
+              "parameters": params, "status": "SCORED" if submission is None else "SUBMISSION"}
+    path = folder / f"conf_{name}.json"
+    path.write_text(json.dumps(record, indent=4))
+    print(f"Run logged: {path}")
+    if submission is not None:
+        SUBMISSIONS_DIR.mkdir(exist_ok=True)
+        submission.to_csv(SUBMISSIONS_DIR / f"sub_{name}.csv", index=False)
+        print(f"Submission written: {SUBMISSIONS_DIR / f'sub_{name}.csv'}")
+    return path
