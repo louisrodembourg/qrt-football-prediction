@@ -16,7 +16,7 @@ match to match: they have to be summarised into a fixed number of columns.
   from volume.
 - **Momentum:** average of the last 5 matches minus average of the season.
 
-Then 2,790 columns remain on the train set after removing those correlated above 0.95 with an earlier one.
+2,790 columns remain on the train set after removing those correlated above 0.95 with an earlier one.
 
 ### What the first version silently missed
 
@@ -31,7 +31,9 @@ Three gaps were found while writing the tests. They are why `--features` has sev
 The published scores were obtained without these columns. `submitted` still reproduces them exactly, and the new sets
 are compared with it below rather than assumed to be better.
 
-FEATURES_TABLE
+Measured with one LightGBM on the same five folds ([paired table](../experiments/README.md#features)): filling the first
+gap changes nothing (+0.0002), adding the duels gives +0.0020 of accuracy, p = 0.27. Neither gain is established.
+`everyone` and `missing` (absent statistics kept as missing) are implemented and tested, not measured.
 
 ## 2. Selection inside the fold
 

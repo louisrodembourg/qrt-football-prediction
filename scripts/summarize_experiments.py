@@ -38,9 +38,10 @@ selection. "Optimized Thresholds" runs tuned class weights on the predictions th
 """
 # What each comparison is about, in the order of the page
 COMPARISONS = {
-    "baselines": "Is the model better than something simple? Team files only.",
-    "features": "Do the features matter? One LightGBM (`screen`), several feature sets (see `src/features.py`).",
-    "pipeline": "Does the pipeline (goal-difference feature, selection, tuned CatBoost) beat that LightGBM?",
+    "baselines": "Is a model better than something simple? Team files only.",
+    "pipeline": "Do boosted trees beat the logistic regression? `cat@team` is the full pipeline (goal-difference "
+                "feature, selection, CatBoost) on the team files; `screen@submitted` is one LightGBM on all the columns.",
+    "features": "Do the features matter? One LightGBM, several feature sets (see `src/features.py`).",
 }
 
 

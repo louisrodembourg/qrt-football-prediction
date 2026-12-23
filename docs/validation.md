@@ -24,8 +24,8 @@ the current files and fails loudly on a reordered one.
 - **One score.** On *n* matches, an accuracy *a* has a standard error of √(a(1−a)/n): **0.0031** on the 25,368 test
   matches and **0.0045** on the 12,303 train matches.
 - **Two scores on the same matches.** The error of the gap is smaller, because matches predicted alike cancel out. It
-  depends on how often the two models disagree. The best and the worst online scores (0.4913 and 0.4873) differ
-  significantly if they disagree on fewer than 10.6 % of the matches. The first version of this page called all the
+  depends on how often the two models disagree. The best and the worst online scores (0.4913 and 0.4873) are 0.0040 apart:
+  that is beyond chance (5 % level) if the two files disagree on fewer than 10.6 % of the matches, unknown otherwise. The first version of this page called all the
   submissions "statistically indistinguishable" from the ±0.003 alone, which does not follow.
   `python scripts/compare_submissions.py A.csv=0.4913 B.csv=0.4873` settles it from the submission files, which are not
   versioned.
@@ -34,7 +34,16 @@ the current files and fails loudly on a reordered one.
 
 ## 3. Something simple to beat
 
-BASELINES
+The first versions had no baseline. On the same folds, leak-free
+([numbers](../experiments/README.md#baselines)):
+
+- always predicting a home win: 43.5 %;
+- a logistic regression on the 534 team columns, its penalty chosen inside the fold: **49.4 %**, in a few seconds.
+
+Neither the CatBoost pipeline on the same columns nor a LightGBM on all 2,790 columns beats it by more than the noise
+([paired table](../experiments/README.md#pipeline)). The full stack was not rerun on these folds (hours of computation);
+its historical CV scores, 0.4935 to 0.4956, come from other runs with a small leak. Its measured advantage is the online
+score, and the logistic regression was never submitted, so the two have not been compared on the test set.
 
 ## 4. Ensemble chosen by nested cross-validation
 
@@ -55,7 +64,7 @@ Online: 0.4873. The gain does not transfer.
 A LightGBM trained to tell train matches from test matches reaches an **AUC of 0.98** (0.5 would mean the same
 distribution). Half of the features have a Kolmogorov-Smirnov distance above 0.10 between the two sets. The most shifted
 are player statistics, for instance the punches of goalkeepers (0.36).
-ADVERSARIAL
+With the team files alone the AUC is 0.89 and 2 % of the columns exceed 0.10: most of the shift comes from the players.
 
 So a proxy validation set was built with the 25 % of train matches that look most like the test set:
 
