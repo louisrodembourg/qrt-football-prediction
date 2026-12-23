@@ -20,7 +20,7 @@ Is a model better than something simple? Team files only.
 
 ### [pipeline](comparisons/pipeline.json)
 
-Do boosted trees beat the logistic regression? `cat@team` is the full pipeline (goal-difference feature, selection, CatBoost) on the team files; `screen@submitted` is one LightGBM on all the columns.
+Do boosted trees beat the logistic regression? `cat@team` is the full pipeline (goal-difference feature, selection, CatBoost) on the team files; `screen@submitted` is one LightGBM, all columns.
 
 12303 matches, 1 x 5-fold cross-validation, gaps against `logreg@team`
 
